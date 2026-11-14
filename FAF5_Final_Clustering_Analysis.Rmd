@@ -1,0 +1,409 @@
+---
+title: "STAT 636 — FAF5 Air Freight Network Clustering"
+author: "Group 19 — Clustering analysis"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: '2'
+  html_notebook:
+    toc: true
+    toc_depth: 2
+---
+
+```r
+install.packages(c("igraph", "rmarkdown", "knitr"))
+```
+
+```{r settings}
+library(igraph)
+file_path <- "/Users/aleckeomany/Downloads/faf_selected_subset.csv"
+origin_col <- "dms_orig"
+dest_col <- "dms_dest"
+weight_col <- "current_million dollars in 2024"
+mode_col <- NULL              # Uploaded extract already contains only air (truck-air)
+mode_value <- 4
+trade_col <- NULL             # Uploaded extract is already domestic-only
+trade_value <- NULL
+k_values <- 2:5
+set.seed(42)
+
+out_dir <- "clustering_results"
+if (!file.exists(file_path)) stop("Cannot find file: ", file_path, "\nChange file_path in the settings chunk.")
+dir.create(out_dir, showWarnings = FALSE)
+```
+
+## 2. Read and prepare freight flows
+
+Each row is an origin–destination flow. We first filter to the intended air-freight/domestic subset, aggregate duplicate origin–destination pairs, then create `A`: **row = origin, column = destination**. We deliberately keep original numeric freight values in `A`.
+
+```{r data}
+d <- read.csv(file_path, stringsAsFactors = FALSE, check.names = FALSE)
+required <- c(origin_col, dest_col, weight_col, mode_col, trade_col)
+required <- required[!is.na(required) & nzchar(required)]
+if (!all(required %in% names(d))) {
+  stop("Missing columns: ", paste(setdiff(required, names(d)), collapse = ", "))
+}
+if (!is.null(mode_col)) d <- d[as.character(d[[mode_col]]) == as.character(mode_value), ]
+if (!is.null(trade_col)) d <- d[as.character(d[[trade_col]]) == as.character(trade_value), ]
+
+flows <- data.frame(
+  origin = as.character(d[[origin_col]]),
+  destination = as.character(d[[dest_col]]),
+  weight = suppressWarnings(as.numeric(d[[weight_col]])),
+  stringsAsFactors = FALSE
+)
+flows <- flows[!is.na(flows$origin) & !is.na(flows$destination) &
+                 nzchar(flows$origin) & nzchar(flows$destination) &
+                 is.finite(flows$weight) & flows$weight >= 0, ]
+flows <- aggregate(weight ~ origin + destination, data = flows, FUN = sum)
+flows <- flows[flows$weight > 0, ]
+if (nrow(flows) == 0) stop("No positive freight flows after filtering. Check settings.")
+
+regions <- sort(unique(c(flows$origin, flows$destination)))
+n <- length(regions)
+if (n < 3) stop("At least three FAF regions are needed.")
+if (max(k_values) >= n) stop("Each k must be smaller than the number of regions.")
+
+# A[i,j] = freight originating in region i and destined for region j.
+A <- matrix(0, nrow = n, ncol = n, dimnames = list(regions, regions))
+i <- match(flows$origin, regions)
+j <- match(flows$destination, regions)
+A[cbind(i, j)] <- flows$weight
+write.csv(A, file.path(out_dir, "directed_adjacency_matrix.csv"))
+write.csv(flows, file.path(out_dir, "aggregated_od_flows.csv"), row.names = FALSE)
+
+# Clustering uses a symmetric similarity matrix (ignores direction).
+# log1p reduces dominance by a few very high-value corridors.
+S <- log1p(A + t(A))
+diag(S) <- 0
+
+# Keep zero-degree regions as unassigned; they cannot be clustered meaningfully.
+active <- which(rowSums(S) > 0)
+if (length(active) <= max(k_values)) stop("Not enough connected regions for k_values.")
+S_active <- S[active, active, drop = FALSE]
+A_active <- A[active, active, drop = FALSE]
+active_regions <- regions[active]
+```
+
+```{r checks}
+cat("Number of regions:", n, "\n")
+cat("Positive origin-destination pairs:", nrow(flows), "\n")
+cat("Total original freight weight:", format(sum(A), big.mark=","), "\n")
+cat("Interregional freight weight:", format(sum(A) - sum(diag(A)), big.mark=","), "\n")
+cat("Isolated regions excluded from clustering:", n - length(active), "\n")
+if (length(active) < n) print(regions[-active])
+head(flows, 10)
+cat("Network density (interregional):",
+    sum(A[row(A) != col(A)] > 0) / (n * (n - 1)), "\n")
+cat("2024 total ($ millions):", round(sum(A), 2), "\n")
+```
+
+
+## 2A. Descriptive results for the presentation
+
+```{r regional-leaders}
+region_summary <- data.frame(
+  region = regions,
+  outgoing_million = rowSums(A),
+  incoming_million = colSums(A),
+  net_outgoing_million = rowSums(A) - colSums(A)
+)
+write.csv(region_summary, file.path(out_dir, "region_summary.csv"), row.names = FALSE)
+knitr::kable(head(region_summary[order(-region_summary$outgoing_million), ], 10), digits = 1,
+             caption = "Top regions by value of originating shipments ($ millions)")
+```
+
+## 3. Spectral clustering (k = 2 to 5)
+
+Spectral clustering uses eigenvectors of the normalized Laplacian, `L = I - D^(-1/2) S D^(-1/2)`, to represent network connectivity, then groups those representations with k-means.
+
+We test several values of `k` rather than selecting one arbitrarily. The similarity matrix uses `log1p(A + t(A))` to reduce the influence of unusually large flows, but **all flow totals and reallocation inputs use the original `A`**.
+
+```{r spectral}
+spectral_cluster <- function(S, k) {
+  degree <- rowSums(S)
+  if (any(degree <= 0)) stop("Spectral clustering needs positive degrees.")
+  D_inv_sqrt <- diag(1 / sqrt(degree))
+  L <- diag(nrow(S)) - D_inv_sqrt %*% S %*% D_inv_sqrt
+  eig <- eigen(L, symmetric = TRUE)
+  # eigen() orders values descending; select the k smallest.
+  U <- eig$vectors[, (ncol(L) - k + 1):ncol(L), drop = FALSE]
+  U <- U[, k:1, drop = FALSE]
+  norms <- sqrt(rowSums(U^2))
+  U <- U / pmax(norms, .Machine$double.eps)
+  kmeans(U, centers = k, nstart = 50)$cluster
+}
+```
+
+## 4. Leiden community detection
+
+Leiden is a useful comparison because it optimizes **modularity** instead of a spectral embedding and k-means. In this version we use the *same undirected, transformed similarity weights* as spectral clustering, which makes the inputs comparable. Leiden may return one cluster on a very dense network; that is a possible finding, not proof of failure.
+
+```{r leiden}
+# Use the same symmetric, log-transformed weights for both methods.
+g_cluster <- graph_from_adjacency_matrix(
+  S_active, mode = "undirected", weighted = TRUE, diag = FALSE
+)
+set.seed(42)
+leiden_fit <- cluster_leiden(
+  g_cluster,
+  objective_function = "modularity",
+  weights = E(g_cluster)$weight,
+  resolution_parameter = 1,
+  n_iterations = 10
+)
+```
+
+## 5. Compare the resulting partitions
+
+The exposure and normalized-cut metrics below use **original directed freight values**, aggregated to an undirected total for normalized cut. Modularity is evaluated on the **log-transformed similarity** graph used by both clustering methods, so it is a clustering-quality measure rather than a measure of economic freight value.
+
+- **Modularity:** how much within-community connection weight exceeds a degree-based baseline. Higher is generally stronger community structure, not necessarily lower disruption.
+- **Normalized cut:** how large the cluster boundary is relative to cluster connection volume. Lower is generally better separation, but values change with the number of clusters.
+- **Between-cluster percentage:** fraction of all *interregional* freight value crossing cluster boundaries. This is **exposure to interruption**, not Wesley's ultimate reallocation impact.
+- **Exports/imports by cluster:** outward vs inward flows across the cluster boundary, which are the inputs to Wesley's balancing adjustment.
+
+Be careful comparing results with different numbers of clusters: simple boundary percentages and normalized cuts are not neutral to the number and size of clusters.
+
+```{r evaluate}
+# Evaluate clustering against ORIGINAL (untransformed) directed freight values.
+W <- A_active + t(A_active)
+diag(W) <- 0
+
+evaluate_partition <- function(labels, A, W) {
+  clusters <- sort(unique(labels))
+  total <- sum(A) - sum(diag(A))    # Interregional flows only
+  within <- 0
+  summary_rows <- list()
+  for (cl in clusters) {
+    ids <- which(labels == cl)
+    outsiders <- which(labels != cl)
+    inside <- sum(A[ids, ids, drop = FALSE])
+    outgoing <- sum(A[ids, outsiders, drop = FALSE])
+    incoming <- sum(A[outsiders, ids, drop = FALSE])
+    within <- within + inside - sum(diag(A[ids, ids, drop = FALSE]))
+    summary_rows[[length(summary_rows) + 1]] <- data.frame(
+      cluster = cl, n_regions = length(ids),
+      internal_value = inside,
+      exports_to_other_clusters = outgoing,
+      imports_from_other_clusters = incoming,
+      net_exports = outgoing - incoming
+    )
+  }
+  by_cluster <- do.call(rbind, summary_rows)
+  between <- total - within
+  # Multiway normalized cut: sum over clusters (cut weight / volume).
+  volume <- rowSums(W)
+  ncut <- 0
+  for (cl in clusters) {
+    ids <- which(labels == cl)
+    outsiders <- which(labels != cl)
+    v <- sum(volume[ids])
+    if (v == 0) { ncut <- NA_real_; break }
+    ncut <- ncut + sum(W[ids, outsiders, drop = FALSE]) / v
+  }
+  S_eval <- log1p(W)
+  g_eval <- graph_from_adjacency_matrix(S_eval, mode = "undirected", weighted = TRUE, diag = FALSE)
+  mod <- modularity(g_eval, membership = as.integer(factor(labels)), weights = E(g_eval)$weight)
+  list(
+    metrics = data.frame(
+      clusters = length(clusters),
+      between_pct = if (total > 0) 100 * between / total else NA_real_,
+      within_pct = if (total > 0) 100 * within / total else NA_real_,
+      normalized_cut = ncut,
+      modularity = mod
+    ),
+    by_cluster = by_cluster
+  )
+}
+
+# Save membership for all regions, with NA for isolated regions.
+save_partition <- function(method, labels) {
+  res <- evaluate_partition(labels, A_active, W)
+  filename <- gsub("[^a-zA-Z0-9_-]", "_", method)
+  assignment <- data.frame(region = regions, cluster = NA_integer_)
+  assignment$cluster[active] <- as.integer(labels)
+  write.csv(assignment, file.path(out_dir, paste0(filename, "_regions.csv")), row.names = FALSE)
+  write.csv(res$by_cluster, file.path(out_dir, paste0(filename, "_cluster_summary.csv")), row.names = FALSE)
+  cbind(method = method, res$metrics)
+}
+
+results <- list()
+for (k in k_values) {
+  labels <- spectral_cluster(S_active, k)
+  results[[length(results) + 1]] <- save_partition(paste0("spectral_k", k), labels)
+}
+leiden_labels <- membership(leiden_fit)
+results[[length(results) + 1]] <- save_partition("leiden", leiden_labels)
+
+comparison <- do.call(rbind, results)
+write.csv(comparison, file.path(out_dir, "method_comparison.csv"), row.names = FALSE)
+print(comparison, row.names = FALSE)
+```
+
+```{r comparison-table}
+knitr::kable(comparison, digits = 3, caption = "Candidate segmentation comparison")
+```
+
+```{r plot, fig.width=10, fig.height=5}
+barplot(comparison$between_pct,
+        names.arg = paste0(comparison$method, " (k=", comparison$clusters, ")"),
+        las = 2, ylab = "% of interregional freight crossing clusters",
+        main = "Freight flows exposed by candidate segmentations")
+```
+
+## 6. Examine cluster balances
+
+These tables tell us if candidate clusters are primarily outward- or inward-facing, and how much flow stays internal versus crosses boundaries. These are **shipment origin/destination balances**, not direct measurements of production or final demand.
+
+```{r cluster-summary}
+spec3 <- read.csv(file.path(out_dir, "spectral_k3_cluster_summary.csv"))
+knitr::kable(spec3, digits = 2, caption = "Spectral, k=3: cluster flow summaries")
+leiden_summary <- read.csv(file.path(out_dir, "leiden_cluster_summary.csv"))
+knitr::kable(leiden_summary, digits = 2, caption = "Leiden: cluster flow summaries")
+```
+
+```{r assignments}
+spectral3 <- read.csv(file.path(out_dir, "spectral_k3_regions.csv"))
+knitr::kable(head(spectral3, 20), caption = "First 20 region assignments (spectral, k=3)")
+```
+
+## 7. Export blocks for reallocation model
+
+For one selected cluster, the script saves the **original** directed matrix in four components:
+
+\[
+A = \begin{bmatrix} A_{\mathrm{lcl}} & A_{\mathrm{exp}} \\ A_{\mathrm{imp}} & A_{\mathrm{frn}} \end{bmatrix}
+\]
+
+`A_lcl` contains flows inside the selected cluster; `A_exp` goes from inside to outside; `A_imp` goes from outside to inside; `A_frn` is outside-to-outside. **These are not the adjusted matrices `A*`**— model applies its own adjustment afterwards.
+
+```{r export-functions}
+# For any chosen cluster, reorder the original directed matrix as:
+# [ A_lcl  A_exp ]
+# [ A_imp  A_frn ]
+# This preserves direction and ORIGINAL freight values (not log-transformed).
+export_wes_blocks <- function(assignment_csv, selected_cluster, prefix = "wes") {
+  assignment <- read.csv(assignment_csv, colClasses = "character")
+  chosen <- assignment$region[!is.na(assignment$cluster) &
+                              assignment$cluster == as.character(selected_cluster)]
+  chosen <- intersect(regions, chosen)
+  other <- setdiff(regions, chosen)
+  if (!length(chosen) || !length(other)) stop("Select a nonempty proper cluster.")
+  A_lcl <- A[chosen, chosen, drop = FALSE]
+  A_exp <- A[chosen, other, drop = FALSE]
+  A_imp <- A[other, chosen, drop = FALSE]
+  A_frn <- A[other, other, drop = FALSE]
+  write.csv(A_lcl, file.path(out_dir, paste0(prefix, "_A_lcl.csv")))
+  write.csv(A_exp, file.path(out_dir, paste0(prefix, "_A_exp.csv")))
+  write.csv(A_imp, file.path(out_dir, paste0(prefix, "_A_imp.csv")))
+  write.csv(A_frn, file.path(out_dir, paste0(prefix, "_A_frn.csv")))
+  invisible(list(A_lcl = A_lcl, A_exp = A_exp, A_imp = A_imp, A_frn = A_frn))
+}
+
+# Example: uncomment after reviewing your results.
+# export_wes_blocks(file.path(out_dir, "spectral_k3_regions.csv"),
+#                   selected_cluster = 1, prefix = "spectral_k3_cluster1")
+```
+
+Uncomment the next chunk after inspecting the output table. This exports cluster 1 of the spectral `k=3` partition:
+
+```{r export-example}
+export_wes_blocks(
+  file.path(out_dir, "spectral_k3_regions.csv"),
+  selected_cluster = 1,
+  prefix = "spectral_k3_cluster1"
+)
+```
+
+```{r compatibility-check}
+# Wesley's scaling C uses total within-cluster weight in the denominator.
+# A zero internal-flow total means his formula needs special handling.
+chosen <- spectral3$region[!is.na(spectral3$cluster) & spectral3$cluster == 1]
+internal_total <- sum(A[chosen, chosen, drop=FALSE])
+cat("Selected cluster internal freight total:", internal_total, "\n")
+if (internal_total == 0) warning("Wesley's C is undefined for this cluster: internal sum is zero.")
+```
+
+## 7A. Export all candidate segmentations
+
+The following code creates a separate folder for each method and cluster. In addition to the four blocks, it saves region order and the complete original directed matrix s.
+
+```{r export-all}
+for (method in c(paste0("spectral_k", k_values), "leiden")) {
+  assignment <- read.csv(file.path(out_dir, paste0(method, "_regions.csv")),
+                         colClasses = "character")
+  for (cl in unique(na.omit(assignment$cluster))) {
+    export_wes_blocks(file.path(out_dir, paste0(method, "_regions.csv")),
+                      cl, paste0(method, "_cluster", cl))
+  }
+}
+```
+
+## 7B. Presentation graphics
+
+```{r cluster-heatmap, fig.width=8, fig.height=7}
+
+# Aggregate freight flows between clusters
+
+labels <- spectral3$cluster[match(regions, spectral3$region)]
+
+cluster_flow <- matrix(
+  0, nrow = 3, ncol = 3,
+  dimnames = list(
+    paste("Cluster", 1:3),
+    paste("Cluster", 1:3)
+  )
+)
+
+for (i in 1:3) {
+  for (j in 1:3) {
+    cluster_flow[i, j] <- sum(
+      A[labels == i, labels == j, drop = FALSE]
+    )
+  }
+}
+
+# Convert to billions of dollars
+cluster_flow <- cluster_flow / 1000
+
+# Heatmap with actual values
+library(ggplot2)
+
+heatmap_df <- as.data.frame(as.table(cluster_flow))
+names(heatmap_df) <- c("Origin", "Destination", "Value")
+
+ggplot(heatmap_df, aes(x = Destination, y = Origin, fill = Value)) +
+  geom_tile(color = "white", linewidth = 2) +
+  geom_text(aes(label = sprintf("$%.1fB", Value)),
+            size = 5, fontface = "bold") +
+  scale_fill_gradient(
+    low = "#fff7ec",
+    high = "#b30000",
+    name = "Freight value ($B)"
+  ) +
+  scale_y_discrete(limits = rev) +
+  coord_equal() +
+  labs(
+    title = "Air Freight Flows Within and Between Clusters",
+    subtitle = "2024 domestic air freight, spectral clustering (k = 3)",
+    x = "Destination cluster",
+    y = "Origin cluster"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    panel.grid = element_blank(),
+    plot.title = element_text(face = "bold"),
+    legend.position = "bottom"
+  )
+
+```
+
+## 8. Interpreting the results and discussion points
+
+1. "We use spectral clustering and Leiden to create different candidate ways of segmenting the air-freight network."
+2. "Spectral lets us change the number of clusters; Leiden gives us an alternative modularity-based partition."
+3. "We compare them using modularity, normalized cut, and how much freight moves between clusters."
+4. "I export each assignment and the four original directed matrix blocks so we can estimate reallocation after a hypothetical segmentation."
+5. "Then we can test whether his impact metric relates consistently to clustering quality. We should not assume that relationship is true ahead of time."
