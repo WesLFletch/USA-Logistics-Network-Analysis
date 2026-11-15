@@ -17,40 +17,49 @@ source("ReallocationMethod.R")
 
 # Performing reallocation on the provided clusters
 
-```{r define full pipeline}
-reallocation_pipeline = function(fnames, # len-4 char, [1]:lcl, [2]:exp, [3]:imp, [4]:frn
-                                 alpha,  # passed down to estimate_reallocation()
-                                 transformation = identity # optional per-element transformation
-                                 ) {
-  A = lapply(fnames, \(fname)as.matrix(read.csv(fname, row.names=1))) %>% # read files
-    do(\(l)rbind(cbind(l[[1]], l[[2]]), cbind(l[[3]], l[[4]]))) %>% # combine into full matrix
-    transformation() # pass elements through optional transformation
-  n = nrow(A) # num total nodes
-  m = nrow(as.matrix(read.csv(fnames[[1]], row.names=1))) # num local nodes
-  segments = list(1:m, (1:n)[-(1:m)]) # define the local and foreign node sets
-  estimate_reallocation(A, alpha, segments) %>% # perform the reallocation method
+```{r run pipeline}
+plot_netw_adjustments = function(methodname) {
+  fname = paste0(methodname, "_regions.RDS")
+  obj = readRDS(paste0(getwd(), subdir, fname))
+  A = obj$A
+  segments = obj$clust_assignments
+  Bhat = estimate_reallocation(A, alpha=0, segments) %>% # perform the reallocation method
     do(\(l)pmax(l$Bhat, 0)) # negative projections arise with sparse matrices, naive correction
+  for (segnum in 1:length(segments)) {
+    lattice::levelplot(
+      log10(1+unname(A)[segments[[segnum]], segments[[segnum]]]), # plot on log scale
+      colorkey = list( # modify key according to log scale
+        at = seq(0, ceiling(log10(max(Bhat))), length.out = 50),
+        labels = list(
+          at = 0:ceiling(log10(max(Bhat))),
+          labels = 10^(0:ceiling(log10(max(Bhat))))
+        )
+      )
+    ) %>%
+      do(\(o){
+        o$main = paste("Isolated", methodname, "segment", segnum, "pre-segmentation")
+        o
+      }) %>%
+      print()
+    lattice::levelplot(
+      log10(1+Bhat[segments[[segnum]], segments[[segnum]]]), # plot on log scale
+      colorkey = list( # modify key according to log scale
+        at = seq(0, ceiling(log10(max(Bhat))), length.out = 50),
+        labels = list(
+          at = 0:ceiling(log10(max(Bhat))),
+          labels = 10^(0:ceiling(log10(max(Bhat))))
+        )
+      )
+    ) %>%
+      do(\(o){
+        o$main = paste("Isolated", methodname, "segment", segnum, "post-segmentation")
+        o
+      }) %>%
+      print()
+  }
+}
+
+for (methodname in c(paste0("spectral_k", 2:5), "leiden")) {
+  plot_netw_adjustments(methodname)
 }
 ```
-
-```{r run pipeline}
-fnames = paste0(getwd(), subdir, c(
-  "spectral_k2_cluster1_A_lcl", "spectral_k2_cluster1_A_exp",
-  "spectral_k2_cluster1_A_imp", "spectral_k2_cluster1_A_frn"
-), ".csv")
-
-out = reallocation_pipeline(fnames, alpha=0, transformation=log1p)
-lattice::levelplot(out)
-```
-
-# Important notes
-
-Currently, only the 2-clusters case is passed through this elementary pipeline. The workhorse function is able to handle an arbitrary number of clusters as the proposed segmentation, but the current data file outputs don't facilitate this particularly well. I will be making select additions to Alec's file to better prepare the data for meshing with the workhorse.
-
-The next data format will be of the form:
-
-- Full logistics network graph A
-
-- Length $K$ list of node cluster memberships
-
-After this is done, this file will be revisited and properly expanded upon, with analyses done for all proposed segmentations.
