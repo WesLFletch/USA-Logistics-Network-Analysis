@@ -302,6 +302,17 @@ export_wes_blocks <- function(assignment_csv, selected_cluster, prefix = "wes") 
   invisible(list(A_lcl = A_lcl, A_exp = A_exp, A_imp = A_imp, A_frn = A_frn))
 }
 
+export_wes_blocks2 = function(write_path, assignments) {
+  list(
+    A = A,
+    clust_assignments = lapply(1:max(as.numeric(assignments$cluster)), \(k){
+      which(as.numeric(assignments$cluster)==k)
+    })
+  ) %>%
+    saveRDS(write_path)
+  invisible(NULL)
+}
+
 # Example: uncomment after reviewing your results.
 # export_wes_blocks(file.path(out_dir, "spectral_k3_regions.csv"),
 #                   selected_cluster = 1, prefix = "spectral_k3_cluster1")
@@ -337,6 +348,7 @@ for (method in c(paste0("spectral_k", k_values), "leiden")) {
   for (cl in unique(na.omit(assignment$cluster))) {
     export_wes_blocks(file.path(out_dir, paste0(method, "_regions.csv")),
                       cl, paste0(method, "_cluster", cl))
+    export_wes_blocks2(file.path(out_dir, paste0(method, "_regions.RDS")), assignment)
   }
 }
 ```
