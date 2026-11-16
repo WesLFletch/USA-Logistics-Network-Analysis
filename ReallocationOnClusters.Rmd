@@ -17,45 +17,102 @@ source("ReallocationMethod.R")
 
 # Performing reallocation on the provided clusters
 
-```{r run pipeline}
+```{r}
 plot_netw_adjustments = function(methodname) {
   fname = paste0(methodname, "_regions.RDS")
   obj = readRDS(paste0(getwd(), subdir, fname))
-  A = obj$A
-  segments = obj$clust_assignments
-  Bhat = estimate_reallocation(A, alpha=0, segments) %>% # perform the reallocation method
-    do(\(l)pmax(l$Bhat, 0)) # negative projections arise with sparse matrices, naive correction
-  for (segnum in 1:length(segments)) {
-    for (pars in list(
-      list(mat = A, txt = "pre-segmentation"),
-      list(mat = Bhat, txt = "post-segmentation")
-    )) {
-      lattice::levelplot(
-      unname(pars$mat)[segments[[segnum]], segments[[segnum]]] %>%
-        do(\(mat)t(mat[nrow(mat):1,])) %>%
-        `+`(1) %>%
-        log10(), # plot on log scale
-      xlab=NULL,
-      ylab=NULL,
-      scales = list(x = list(draw = F), y = list(draw = F)),
-      colorkey = list( # modify key according to log scale
-        at = seq(0, ceiling(log10(max(Bhat))), length.out = 50),
-        labels = list(
-          at = 0:ceiling(log10(max(Bhat))),
-          labels = 10^(0:ceiling(log10(max(Bhat))))
-        )
+  Asort = obj$A[reduce(obj$clust_assignments, c),reduce(obj$clust_assignments, c)]
+  Bhat = estimate_reallocation(obj$A, 0, obj$clust_assignments) %>%
+    do(\(l)pmax(l$Bhat, 0))
+  Bsort = Bhat[reduce(obj$clust_assignments, c),reduce(obj$clust_assignments, c)]
+  lattice::levelplot(
+    (Asort) %>%
+      do(\(mat)t(mat[nrow(mat):1,])) %>%
+      `+`(1) %>%
+      log10(), # plot on log scale
+    xlab=NULL,
+    ylab=NULL,
+    scales = list(x = list(draw = F), y = list(draw = F)),
+    colorkey = list( # modify key according to log scale
+      at = seq(0, ceiling(log10(max(Asort))), length.out = 50),
+      labels = list(
+        at = 0:ceiling(log10(max(Asort))),
+        labels = 10^(0:ceiling(log10(max(Asort))))
       )
-    ) %>%
-      do(\(o){
-        o$main = paste("Isolated", methodname, "segment", segnum, pars$txt)
-        o
-      }) %>%
-      print()
-    }
-  }
+    )
+  ) %>%
+    do(\(o){
+      o$main = paste(methodname, "clustering, pre-segmentation")
+      o
+    }) %>%
+    print()
+  lattice::levelplot(
+    (Bsort) %>%
+      do(\(mat)t(mat[nrow(mat):1,])) %>%
+      `+`(1) %>%
+      log10(), # plot on log scale
+    xlab=NULL,
+    ylab=NULL,
+    scales = list(x = list(draw = F), y = list(draw = F)),
+    colorkey = list( # modify key according to log scale
+      at = seq(0, ceiling(log10(max(Bsort))), length.out = 50),
+      labels = list(
+        at = 0:ceiling(log10(max(Bsort))),
+        labels = 10^(0:ceiling(log10(max(Bsort))))
+      )
+    )
+  ) %>%
+    do(\(o){
+      o$main = paste(methodname, "clustering, post-segmentation")
+      o
+    }) %>%
+    print()
 }
 
 for (methodname in c(paste0("spectral_k", 2:5), "leiden")) {
   plot_netw_adjustments(methodname)
 }
+```
+
+```{r}
+# plot_netw_adjustments = function(methodname) {
+#   fname = paste0(methodname, "_regions.RDS")
+#   obj = readRDS(paste0(getwd(), subdir, fname))
+#   A = obj$A
+#   segments = obj$clust_assignments
+#   Bhat = estimate_reallocation(A, alpha=0, segments) %>% # perform the reallocation method
+#     do(\(l)pmax(l$Bhat, 0)) # negative projections arise with sparse matrices, naive correction
+#   for (segnum in 1:length(segments)) {
+#     for (pars in list(
+#       list(mat = A, txt = "pre-segmentation"),
+#       list(mat = Bhat, txt = "post-segmentation")
+#     )) {
+#       lattice::levelplot(
+#       unname(pars$mat)[segments[[segnum]], segments[[segnum]]] %>%
+#         do(\(mat)t(mat[nrow(mat):1,])) %>%
+#         `+`(1) %>%
+#         log10(), # plot on log scale
+#       xlab=NULL,
+#       ylab=NULL,
+#       scales = list(x = list(draw = F), y = list(draw = F)),
+#       colorkey = list( # modify key according to log scale
+#         at = seq(0, ceiling(log10(max(Bhat))), length.out = 50),
+#         labels = list(
+#           at = 0:ceiling(log10(max(Bhat))),
+#           labels = 10^(0:ceiling(log10(max(Bhat))))
+#         )
+#       )
+#     ) %>%
+#       do(\(o){
+#         o$main = paste("Isolated", methodname, "segment", segnum, pars$txt)
+#         o
+#       }) %>%
+#       print()
+#     }
+#   }
+# }
+# 
+# for (methodname in c(paste0("spectral_k", 2:5), "leiden")) {
+#   plot_netw_adjustments(methodname)
+# }
 ```
