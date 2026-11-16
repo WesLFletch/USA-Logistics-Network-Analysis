@@ -26,8 +26,18 @@ plot_netw_adjustments = function(methodname) {
   Bhat = estimate_reallocation(A, alpha=0, segments) %>% # perform the reallocation method
     do(\(l)pmax(l$Bhat, 0)) # negative projections arise with sparse matrices, naive correction
   for (segnum in 1:length(segments)) {
-    lattice::levelplot(
-      log10(1+unname(A)[segments[[segnum]], segments[[segnum]]]), # plot on log scale
+    for (pars in list(
+      list(mat = A, txt = "pre-segmentation"),
+      list(mat = Bhat, txt = "post-segmentation")
+    )) {
+      lattice::levelplot(
+      unname(pars$mat)[segments[[segnum]], segments[[segnum]]] %>%
+        do(\(mat)t(mat[nrow(mat):1,])) %>%
+        `+`(1) %>%
+        log10(), # plot on log scale
+      xlab=NULL,
+      ylab=NULL,
+      scales = list(x = list(draw = F), y = list(draw = F)),
       colorkey = list( # modify key according to log scale
         at = seq(0, ceiling(log10(max(Bhat))), length.out = 50),
         labels = list(
@@ -37,25 +47,11 @@ plot_netw_adjustments = function(methodname) {
       )
     ) %>%
       do(\(o){
-        o$main = paste("Isolated", methodname, "segment", segnum, "pre-segmentation")
+        o$main = paste("Isolated", methodname, "segment", segnum, pars$txt)
         o
       }) %>%
       print()
-    lattice::levelplot(
-      log10(1+Bhat[segments[[segnum]], segments[[segnum]]]), # plot on log scale
-      colorkey = list( # modify key according to log scale
-        at = seq(0, ceiling(log10(max(Bhat))), length.out = 50),
-        labels = list(
-          at = 0:ceiling(log10(max(Bhat))),
-          labels = 10^(0:ceiling(log10(max(Bhat))))
-        )
-      )
-    ) %>%
-      do(\(o){
-        o$main = paste("Isolated", methodname, "segment", segnum, "post-segmentation")
-        o
-      }) %>%
-      print()
+    }
   }
 }
 
