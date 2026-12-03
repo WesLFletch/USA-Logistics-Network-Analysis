@@ -11,3 +11,5 @@ This repository contains the primary software contributions of the corresponding
 `FAF5_Final_Clustering_Analysis.Rmd`: Performs exploratory and clustering analyses on the real data.
 
 `ReallocationOnClusters.Rmd`: Given pre-computed data clusters, performs the re-allocation methodology on said clusters.
+
+`faf_selected_subset.csv`: Data used in the analysis, queried from the US Buerau of Transportation Statistics Freight Analysis Framework.
