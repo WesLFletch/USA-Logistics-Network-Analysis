@@ -6,6 +6,8 @@ This repository contains the primary software contributions of the corresponding
 
 ## Repository contents
 
+`air_freight_eda.Rmd`: Performs exploratory data analysis of air faf5 data and single node removal exercise.
+
 `ReallocationMethod.R`: Definition of the post-segmentation re-allocation methodology.
 
 `FAF5_Final_Clustering_Analysis.Rmd`: Performs exploratory and clustering analyses on the real data.
