@@ -1,0 +1,977 @@
+---
+title: "Exploratory Data Analysis of the U.S. Air Freight Network (FAF5)"
+output:
+  html_document:
+    df_print: paged
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include = FALSE}
+# set global chunk options: show code, hide the "##" prefix on printed output, and use wide figures
+knitr::opts_chunk$set(echo = TRUE, comment = "", fig.width = 8, fig.height = 5, warning = FALSE, message = FALSE)
+```
+
+```{r packages}
+# load igraph for all graph construction and network measures (everything else is base R)
+library(igraph)
+# define a small helper that turns tapply() output into a plain named numeric vector
+named = function(x) setNames(as.numeric(x), names(x))
+```
+
+# Network summary
+
+```{r load}
+# path to the FAF air subset; edit this if the file lives somewhere else
+data_path = "faf_selected_subset.csv"
+# read the csv, keeping the original column names that contain spaces
+df = read.csv(data_path, check.names = FALSE, stringsAsFactors = FALSE)
+# report the size of the data in a sentence
+cat(sprintf("The data has %d rows and %d columns.\n", nrow(df), ncol(df)))
+# set the main analysis year (used throughout the file)
+yr = 2024
+```
+
+```{r network-summary}
+# sum current-dollar value over commodities and distance bands for each origin-destination pair
+sum_edges = aggregate(df[[paste0("current_million dollars in ", yr)]], by = list(from = df$dms_orig, to = df$dms_dest), FUN = sum)
+# name the summed column "weight"
+names(sum_edges)[3] = "weight"
+# keep positive flows between different zones (self-loops dropped, as in the rest of the file)
+sum_edges = sum_edges[sum_edges$weight > 0 & sum_edges$from != sum_edges$to, ]
+# directed graph that includes every zone, even zones with no flows in this year
+g_sum = graph_from_data_frame(sum_edges, directed = TRUE, vertices = data.frame(name = sort(unique(c(df$dms_orig, df$dms_dest)))))
+# copy without weights so path measures count hops instead of treating dollars as distances
+g_hop = delete_edge_attr(g_sum, "weight")
+# out-eccentricity of each zone: the most hops needed to reach any zone it can reach
+ecc_out = eccentricity(g_hop, mode = "out")
+# zones with at least one outgoing corridor (zones with none have eccentricity 0 and would force the radius to 0)
+has_out = degree(g_hop, mode = "out") > 0
+# one-row network summary as a data frame of doubles
+net_summary = data.frame(Nodes = as.numeric(vcount(g_hop)), Edges = as.numeric(ecount(g_hop)), AvgDegree = mean(degree(g_hop, mode = "all")), Density = edge_density(g_hop), Components = as.numeric(components(g_hop, mode = "weak")$no), Radius = as.numeric(min(ecc_out[has_out])), Diameter = as.numeric(diameter(g_hop, directed = TRUE, unconnected = TRUE)), AvgPathLength = mean_distance(g_hop, directed = TRUE, unconnected = TRUE), Transitivity = transitivity(g_hop, type = "global"), AvgClustering = transitivity(g_hop, type = "average"))
+# show the summary, rounded for readability
+round(net_summary, 4)
+```
+
+This summary describes the directed `r yr` network: zones are nodes, and an edge is any origin–destination pair with positive current-dollar flow. Self-loops are excluded. AvgDegree is the mean of in-degree plus out-degree, which equals 2E/N. Components counts weakly connected components. Radius, Diameter and AvgPathLength are directed hop counts: weights are ignored and only reachable pairs count. The radius is taken over zones that have at least one outgoing corridor. Transitivity (global) and AvgClustering (the mean of local clustering coefficients, over zones with degree of at least 2) ignore edge direction.
+
+```{r centrality-top5}
+# total degree (number of in- plus out-corridors, unweighted) of every zone
+c_deg = degree(g_hop, mode = "all")
+# undirected copy of the weighted graph, summing current-dollar flow in both directions of each pair
+g_und = as.undirected(g_sum, mode = "collapse", edge.attr.comb = list(weight = "sum"))
+# eigenvector centrality weighted by current dollars (scaled so the top zone scores 1)
+c_eig = eigen_centrality(g_und, weights = E(g_und)$weight)$vector
+# betweenness: number of directed shortest paths (in hops) passing through each zone
+c_btw = betweenness(g_hop, directed = TRUE)
+# normalized closeness on hop distances, ignoring direction (zones with no corridors get NaN)
+c_clo = closeness(g_hop, mode = "all", normalized = TRUE)
+# total current-dollar value (million $, in plus out) of every zone
+c_usd_total = strength(g_sum, mode = "all")
+# current-dollar value received (imports) by every zone
+c_usd_in = strength(g_sum, mode = "in")
+# current-dollar value shipped (exports) by every zone
+c_usd_out = strength(g_sum, mode = "out")
+# helper: the five highest-scoring zones written as "FAF Zone (Value)"
+top5 = function(x, digits) {
+  # positions of the five largest values, with missing values placed last
+  o = order(x, decreasing = TRUE, na.last = TRUE)[1:5]
+  # format the scores with the requested decimals and thousands separators
+  v = formatC(unname(x[o]), format = "f", digits = digits, big.mark = ",")
+  # combine each zone name with its formatted score
+  paste0(names(x)[o], " (", v, ")")
+# end of top5
+}
+# side-by-side ranking table: each cell is "FAF Zone (Value)"; current-dollar columns are in million $
+centrality_top5 = data.frame(Rank = 1:5, Degree = top5(c_deg, 0), Eigenvector = top5(c_eig, 4), Betweenness = top5(c_btw, 1), Closeness = top5(c_clo, 4), Total_USD_current = top5(c_usd_total, 1), In_USD_current = top5(c_usd_in, 1), Out_USD_current = top5(c_usd_out, 1))
+# show the table
+centrality_top5
+```
+
+How each ranking is calculated:
+
+- **Degree** counts corridors (in plus out) and ignores weights.
+- **Eigenvector** centrality is weighted by current-dollar flow, on an undirected version of the graph where both directions of a pair are summed. Directed eigenvector centrality is unstable when some zones only receive freight.
+- **Betweenness** counts directed shortest paths in hops.
+- **Closeness** uses hop distances with direction ignored. In directed mode, a zone that reaches only a few others would score artificially high.
+- **Total_USD_current, In_USD_current and Out_USD_current** are weighted degree (strength) in current million dollars: total flow, imports and exports.
+
+# 1. Data audit
+
+```{r audit-categorical}
+# list the categorical columns that define each flow record
+cat_cols = c("dms_orig", "dms_dest", "sctg2", "dms_mode", "dist_band")
+# count the distinct values in each categorical column and show it as a data frame
+data.frame(column = cat_cols, n_unique = sapply(cat_cols, function(col) length(unique(df[[col]]))), row.names = NULL)
+# show the transport modes present (this subset should only contain air)
+as.data.frame(table(mode = df$dms_mode))
+```
+
+```{r audit-missing}
+# count missing values in every column
+missing_df = data.frame(column = names(df), n_missing = colSums(is.na(df)), row.names = NULL)
+# show only columns that have missing values, or report that there are none
+if (sum(missing_df$n_missing) > 0) missing_df[missing_df$n_missing > 0, ] else cat("There are no missing values in any column.\n")
+```
+
+```{r audit-zeros-loops}
+# build the column names for that year's measures
+tons_col = paste0("thousand tons in ", yr)
+# constant (2017) dollar value column
+value_col = paste0("million dollars in ", yr)
+# ton-miles column
+tm_col = paste0("million ton-miles in ", yr)
+# copy the chosen year's measures into short column names for easier use later
+df$tons_y = df[[tons_col]]
+# constant-dollar value for the chosen year
+df$value_y = df[[value_col]]
+# ton-miles for the chosen year
+df$tm_y = df[[tm_col]]
+# current (nominal) million-dollar column: the PRIMARY weight used throughout this file
+usd_col = paste0("current_million dollars in ", yr)
+# current-dollar value for the chosen year
+df$usd_y = df[[usd_col]]
+# count rows with zero current-dollar value in the chosen year
+n_zero = sum(df$usd_y == 0)
+# report zero-value rows in a sentence
+cat(sprintf("%d rows (%.1f%%) have zero current-dollar value in %d.\n", n_zero, 100 * n_zero / nrow(df), yr))
+# count rows with zero tonnage, for comparison
+n_zero_t = sum(df$tons_y == 0)
+# report zero-tonnage rows in a sentence
+cat(sprintf("%d rows (%.1f%%) have zero tonnage in %d.\n", n_zero_t, 100 * n_zero_t / nrow(df), yr))
+# flag rows where a zone ships to itself (self-loops)
+df$self_loop = df$dms_orig == df$dms_dest
+# report the number of self-loop rows and the distinct zones involved
+cat(sprintf("%d rows are self-loops, covering %d zones, and carry $%.2f million (current) in %d.\n", sum(df$self_loop), length(unique(df$dms_orig[df$self_loop])), sum(df$usd_y[df$self_loop]), yr))
+# report the smallest positive value, which shows how coarse the rounding is
+cat(sprintf("The smallest positive current-dollar value is $%s million.\n", format(min(df$usd_y[df$usd_y > 0]))))
+```
+
+```{r audit-domestic}
+# combine all origin and destination zone labels
+all_nodes = sort(unique(c(df$dms_orig, df$dms_dest)))
+# FAF foreign regions use codes 801-808, so check whether any zone code starts with 8
+n_foreign = sum(substr(all_nodes, 1, 1) == "8")
+# report whether the subset is purely domestic
+cat(sprintf("There are %d zones in total, of which %d carry a foreign (8xx) code.\n", length(all_nodes), n_foreign))
+```
+
+```{r audit-years}
+# list the years available in the file
+years = 2017:2024
+# total tons, constant dollars, current dollars and ton-miles for each year
+year_tot = data.frame(year = years, thousand_tons = sapply(years, function(y) sum(df[[paste0("thousand tons in ", y)]])), million_usd_2017 = sapply(years, function(y) sum(df[[paste0("million dollars in ", y)]])), million_usd_current = sapply(years, function(y) sum(df[[paste0("current_million dollars in ", y)]])), million_ton_miles = sapply(years, function(y) sum(df[[paste0("million ton-miles in ", y)]])))
+# show yearly totals as a data frame
+year_tot
+```
+
+Note: FAF5's base year (2017) comes from the Commodity Flow Survey. The years 2018–2024 are modeled annual estimates, so differences between years partly reflect the model.
+
+# 2. Network construction choices
+
+```{r build-edges}
+# helper: sum a weight column over origin-destination pairs to make a weighted edge list
+build_edges = function(data, wcol, drop_loops = TRUE) {
+  # sum the chosen weight across commodities and distance bands for each origin-destination pair
+  e = aggregate(data[[wcol]], by = list(from = data$dms_orig, to = data$dms_dest), FUN = sum)
+  # rename the summed column to "weight" so igraph picks it up automatically
+  names(e)[3] = "weight"
+  # drop zone-to-itself flows if requested
+  if (drop_loops) e = e[e$from != e$to, ]
+  # keep only pairs with positive flow
+  e = e[e$weight > 0, ]
+  # reset row names for clean printing
+  rownames(e) = NULL
+  # return the edge list
+  return(e)
+# end of build_edges
+}
+# PRIMARY edge list, weighted by current million dollars (used in every later section)
+edges_usd = build_edges(df, "usd_y")
+# comparison edge list weighted by tons
+edges_tons = build_edges(df, "tons_y")
+# comparison edge list weighted by constant (2017) dollars
+edges_value = build_edges(df, "value_y")
+# comparison edge list weighted by ton-miles
+edges_tm = build_edges(df, "tm_y")
+# vertex table with every zone, so zones without flows still appear with strength 0
+vertex_df = data.frame(name = all_nodes)
+# PRIMARY directed weighted graph using current dollars
+g_usd = graph_from_data_frame(edges_usd, directed = TRUE, vertices = vertex_df)
+# comparison graph using tons
+g_tons = graph_from_data_frame(edges_tons, directed = TRUE, vertices = vertex_df)
+# comparison graph using constant dollars
+g_value = graph_from_data_frame(edges_value, directed = TRUE, vertices = vertex_df)
+# comparison graph using ton-miles
+g_tm = graph_from_data_frame(edges_tm, directed = TRUE, vertices = vertex_df)
+# summarise graph size under each weighting as a data frame
+data.frame(weighting = c("current $ (primary)", "tons", "constant 2017 $", "ton-miles"), nodes = c(vcount(g_usd), vcount(g_tons), vcount(g_value), vcount(g_tm)), edges = c(ecount(g_usd), ecount(g_tons), ecount(g_value), ecount(g_tm)), density = round(c(edge_density(g_usd), edge_density(g_tons), edge_density(g_value), edge_density(g_tm)), 4))
+```
+
+```{r sensitivity}
+# out-strength of each zone under each of the four weightings
+sens = data.frame(current_usd = strength(g_usd, mode = "out"), tons = strength(g_tons, mode = "out"), constant_usd = strength(g_value, mode = "out"), ton_miles = strength(g_tm, mode = "out"))
+# Spearman rank correlation of out-strength across weightings, shown as a data frame
+as.data.frame(round(cor(sens, method = "spearman"), 3))
+# top 10 exporting zones under each weighting, side by side
+data.frame(rank = 1:10, by_current_usd = rownames(sens)[order(-sens$current_usd)][1:10], by_tons = rownames(sens)[order(-sens$tons)][1:10], by_constant_usd = rownames(sens)[order(-sens$constant_usd)][1:10], by_ton_miles = rownames(sens)[order(-sens$ton_miles)][1:10])
+```
+
+From this point on, every weighted measure uses current (nominal) million dollars. Tons and the other weightings appear only as comparisons. Within a single year, current and constant dollars differ only through commodity-specific price indices, so they should rank zones almost identically.
+
+# 3. Node-level summaries
+
+```{r node-table}
+# node table: weighted and unweighted in/out degree from the current-dollar graph
+node_df = data.frame(zone = V(g_usd)$name, out_strength = strength(g_usd, mode = "out"), in_strength = strength(g_usd, mode = "in"), out_degree = degree(g_usd, mode = "out"), in_degree = degree(g_usd, mode = "in"), row.names = NULL)
+# total throughput of each zone (no double counting because self-loops were removed)
+node_df$total_strength = node_df$out_strength + node_df$in_strength
+# net balance: positive means net producer (exporter), negative means net consumer (importer)
+node_df$net_balance = node_df$out_strength - node_df$in_strength
+# summary statistics of the node measures as a data frame
+data.frame(measure = c("out_strength", "in_strength", "out_degree", "in_degree"), t(sapply(node_df[, c("out_strength", "in_strength", "out_degree", "in_degree")], function(x) round(c(min = min(x), median = median(x), mean = mean(x), max = max(x)), 3))), row.names = NULL)
+```
+
+```{r node-hist}
+# histogram of log10 out-strength for zones that ship something
+hist(log10(node_df$out_strength[node_df$out_strength > 0]), breaks = 30, main = "Out-strength (exports) per zone", xlab = "log10(million current $)", col = "grey70", border = "white")
+# histogram of log10 in-strength for zones that receive something
+hist(log10(node_df$in_strength[node_df$in_strength > 0]), breaks = 30, main = "In-strength (imports) per zone", xlab = "log10(million current $)", col = "grey70", border = "white")
+```
+
+```{r node-top}
+# top 10 zones by exports
+head(node_df[order(-node_df$out_strength), c("zone", "out_strength", "out_degree")], 10)
+# top 10 zones by imports
+head(node_df[order(-node_df$in_strength), c("zone", "in_strength", "in_degree")], 10)
+# top 10 net producers (largest positive balance)
+head(node_df[order(-node_df$net_balance), c("zone", "out_strength", "in_strength", "net_balance")], 10)
+# top 10 net consumers (most negative balance)
+head(node_df[order(node_df$net_balance), c("zone", "out_strength", "in_strength", "net_balance")], 10)
+```
+
+```{r strength-vs-degree}
+# keep zones with at least one outgoing edge so the log scale is defined
+pos_out = node_df$out_degree > 0
+# scatter of out-degree vs out-strength on log-log axes
+plot(node_df$out_degree[pos_out], node_df$out_strength[pos_out], log = "xy", pch = 19, col = rgb(0, 0, 0, 0.5), xlab = "Out-degree (number of destinations)", ylab = "Out-strength (million current $)", main = "Out-strength vs out-degree")
+# keep zones with at least one incoming edge
+pos_in = node_df$in_degree > 0
+# scatter of in-degree vs in-strength on log-log axes
+plot(node_df$in_degree[pos_in], node_df$in_strength[pos_in], log = "xy", pch = 19, col = rgb(0, 0, 0, 0.5), xlab = "In-degree (number of origins)", ylab = "In-strength (million current $)", main = "In-strength vs in-degree")
+```
+
+```{r partner-concentration}
+# share of each destination's total inflow that comes from this edge's origin
+edges_usd$share_of_dest_in = edges_usd$weight / node_df$in_strength[match(edges_usd$to, node_df$zone)]
+# share of each origin's total outflow that goes to this edge's destination
+edges_usd$share_of_orig_out = edges_usd$weight / node_df$out_strength[match(edges_usd$from, node_df$zone)]
+# Herfindahl index of suppliers for each destination (1 = a single supplier)
+in_hhi = named(tapply(edges_usd$share_of_dest_in^2, edges_usd$to, sum))
+# Herfindahl index of customers for each origin
+out_hhi = named(tapply(edges_usd$share_of_orig_out^2, edges_usd$from, sum))
+# largest single-supplier share for each destination
+top_supplier = named(tapply(edges_usd$share_of_dest_in, edges_usd$to, max))
+# attach the supplier HHI to the node table
+node_df$in_hhi = unname(in_hhi[node_df$zone])
+# attach the customer HHI to the node table
+node_df$out_hhi = unname(out_hhi[node_df$zone])
+# effective number of suppliers (inverse HHI)
+node_df$eff_suppliers = 1 / node_df$in_hhi
+# attach the largest supplier share
+node_df$top_supplier_share = unname(top_supplier[node_df$zone])
+# among zones with above-median imports, the 10 with the most concentrated suppliers
+exposed = node_df[!is.na(node_df$in_hhi) & node_df$in_strength >= median(node_df$in_strength), ]
+# show those most exposed destinations as a data frame
+head(exposed[order(-exposed$in_hhi), c("zone", "in_strength", "in_degree", "in_hhi", "eff_suppliers", "top_supplier_share")], 10)
+```
+
+# 4. Edge-level summaries
+
+```{r edge-dist}
+# quantiles of edge weights (million current $)
+q = quantile(edges_usd$weight, c(0, 0.10, 0.25, 0.50, 0.75, 0.90, 0.99, 1))
+# show the quantiles as a data frame
+data.frame(quantile = names(q), million_usd_current = signif(as.numeric(q), 4))
+# histogram of log10 edge weight
+hist(log10(edges_usd$weight), breaks = 40, main = "Edge weight distribution", xlab = "log10(million current $)", col = "grey70", border = "white")
+```
+
+```{r lorenz}
+# sort edge weights from smallest to largest
+w_sorted = sort(edges_usd$weight)
+# number of edges
+n_e = length(w_sorted)
+# cumulative share of total current-dollar value
+cum_share = cumsum(w_sorted) / sum(w_sorted)
+# cumulative share of edges
+edge_frac = seq_len(n_e) / n_e
+# Lorenz curve of edge weights
+plot(edge_frac, cum_share, type = "l", lwd = 2, xlab = "Cumulative share of edges (smallest first)", ylab = "Cumulative share of value (current $)", main = "Lorenz curve of edge weights")
+# add the line of perfect equality for reference
+abline(0, 1, lty = 2, col = "grey50")
+# Gini coefficient from the discrete Lorenz curve
+gini = 1 + 1 / n_e - 2 * sum(cum_share) / n_e
+# edge weights sorted from largest to smallest
+w_desc = rev(w_sorted)
+# show the Gini and the share of value carried by the top 1%, 5% and 10% of edges
+data.frame(statistic = c("Gini coefficient", "share of value on top 1% of edges", "share on top 5%", "share on top 10%"), value = round(c(gini, sum(w_desc[1:ceiling(0.01 * n_e)]) / sum(w_desc), sum(w_desc[1:ceiling(0.05 * n_e)]) / sum(w_desc), sum(w_desc[1:ceiling(0.10 * n_e)]) / sum(w_desc)), 4))
+# the 10 highest-value corridors
+head(edges_usd[order(-edges_usd$weight), c("from", "to", "weight", "share_of_dest_in")], 10)
+```
+
+```{r backbone}
+# out-degree of each edge's origin
+k_out = node_df$out_degree[match(edges_usd$from, node_df$zone)]
+# in-degree of each edge's destination
+k_in = node_df$in_degree[match(edges_usd$to, node_df$zone)]
+# disparity-filter p-value from the origin's side (a zone's only link is always kept, coded as 0)
+alpha_out = ifelse(k_out > 1, (1 - edges_usd$share_of_orig_out)^(k_out - 1), 0)
+# disparity-filter p-value from the destination's side
+alpha_in = ifelse(k_in > 1, (1 - edges_usd$share_of_dest_in)^(k_in - 1), 0)
+# keep an edge if it is significant for either endpoint
+edges_usd$alpha = pmin(alpha_out, alpha_in)
+# significance level for the backbone
+alpha_level = 0.05
+# backbone edge list
+backbone = edges_usd[edges_usd$alpha < alpha_level, ]
+# backbone graph (only zones touched by backbone edges)
+g_bb = graph_from_data_frame(backbone[, c("from", "to", "weight")], directed = TRUE)
+# how much of the network the backbone keeps
+data.frame(measure = c("edges kept", "share of edges kept", "share of value kept", "zones kept"), value = round(c(nrow(backbone), nrow(backbone) / nrow(edges_usd), sum(backbone$weight) / sum(edges_usd$weight), vcount(g_bb)), 4))
+```
+
+```{r reciprocity}
+# key for each edge in its own direction
+key_fwd = paste(edges_usd$from, edges_usd$to, sep = "|")
+# key for the reverse direction of each edge
+key_rev = paste(edges_usd$to, edges_usd$from, sep = "|")
+# weight of the reverse edge (B -> A) for each edge A -> B
+rev_w = edges_usd$weight[match(key_rev, key_fwd)]
+# a missing reverse edge has zero weight
+rev_w[is.na(rev_w)] = 0
+# weighted reciprocity: share of value that is matched by flow in the opposite direction
+w_recip = sum(pmin(edges_usd$weight, rev_w)) / sum(edges_usd$weight)
+# report unweighted and weighted reciprocity in a sentence
+cat(sprintf("Unweighted reciprocity is %.3f, while weighted reciprocity is %.3f.\n", reciprocity(g_usd), w_recip))
+```
+
+# 5. Structural measures (full graph vs backbone)
+
+```{r structure}
+# helper returning a vector of structural summaries for a directed graph
+struct_summary = function(g) c(nodes = vcount(g), edges = ecount(g), density = edge_density(g), reciprocity = reciprocity(g), weak_components = components(g, mode = "weak")$no, strong_components = components(g, mode = "strong")$no, largest_scc = max(components(g, mode = "strong")$csize), degree_assortativity = assortativity_degree(g, directed = TRUE), global_transitivity = transitivity(g, type = "global"))
+# compute the summaries for the full current-dollar graph
+s_full = struct_summary(g_usd)
+# compute the summaries for the backbone
+s_bb = struct_summary(g_bb)
+# show both side by side as a data frame
+data.frame(measure = names(s_full), full_graph = round(s_full, 4), backbone = round(s_bb, 4), row.names = NULL)
+```
+
+```{r betweenness}
+# igraph treats weights as distances, so heavier corridors should be "shorter": use 1 / value
+bb_dist = 1 / E(g_bb)$weight
+# weighted directed betweenness on the backbone
+btw = betweenness(g_bb, directed = TRUE, weights = bb_dist)
+# betweenness table joined with total throughput
+btw_df = data.frame(zone = names(btw), betweenness = btw, total_strength = node_df$total_strength[match(names(btw), node_df$zone)], row.names = NULL)
+# top 10 zones by weighted betweenness
+head(btw_df[order(-btw_df$betweenness), ], 10)
+# rank agreement between betweenness and throughput
+cat(sprintf("Spearman correlation between backbone betweenness and total throughput: %.3f.\n", cor(btw_df$betweenness, btw_df$total_strength, method = "spearman")))
+```
+
+Caveat: FAF origin–destination pairs run from shipper to receiver, so this betweenness reflects positions in the shipper–receiver backbone, not physical routing through hubs such as Memphis or Louisville.
+
+# 6. Distance and geography
+
+```{r distance-bands}
+# total current-dollar value and tons by distance band
+band_df = aggregate(cbind(usd_y, tons_y) ~ dist_band, data = df, FUN = sum)
+# number of records in each band
+band_df$n_rows = as.numeric(table(df$dist_band)[band_df$dist_band])
+# share of current-dollar value in each band
+band_df$usd_share = round(band_df$usd_y / sum(band_df$usd_y), 4)
+# share of tonnage in each band, for comparison
+band_df$tons_share = round(band_df$tons_y / sum(band_df$tons_y), 4)
+# value density: million current $ per thousand tons times 1000 gives current $ per ton
+band_df$usd_per_ton = round(1000 * band_df$usd_y / band_df$tons_y, 0)
+# show the band table
+band_df
+# widen the bottom margin for the long band labels
+par(mar = c(9, 4, 3, 1))
+# bar chart of current-dollar value share by distance band
+barplot(band_df$usd_share, names.arg = band_df$dist_band, las = 2, col = "grey40", ylab = "Share of value (current $)", main = paste("Value share by distance band,", yr))
+```
+
+```{r noncontiguous}
+# FAF zone codes for Alaska and Hawaii
+nc_codes = c("020", "151", "159")
+# flag edges that start or end in Alaska or Hawaii
+edges_usd$touches_ak_hi = substr(edges_usd$from, 1, 3) %in% nc_codes | substr(edges_usd$to, 1, 3) %in% nc_codes
+# same flag on the tons edge list, for comparison
+edges_tons$touches_ak_hi = substr(edges_tons$from, 1, 3) %in% nc_codes | substr(edges_tons$to, 1, 3) %in% nc_codes
+# report their share of edges, value and tons
+cat(sprintf("Edges touching Alaska or Hawaii are %.1f%% of edges and carry %.1f%% of current-dollar value (versus %.1f%% of tons).\n", 100 * mean(edges_usd$touches_ak_hi), 100 * sum(edges_usd$weight[edges_usd$touches_ak_hi]) / sum(edges_usd$weight), 100 * sum(edges_tons$weight[edges_tons$touches_ak_hi]) / sum(edges_tons$weight)))
+```
+
+Section 11 draws the network on a U.S. map.
+
+```{r gravity}
+# observations are origin x destination x distance band (a pair can appear in more than one band); self-loops excluded
+pairs = aggregate(usd_y ~ dms_orig + dms_dest + dist_band, data = df[!df$self_loop, ], FUN = sum)
+# approximate midpoint (miles) of each band; the open-ended top band is set to 2,500
+band_mid = c("1" = 50, "2" = 175, "3" = 375, "4" = 625, "5" = 875, "6" = 1250, "7" = 1750, "8" = 2500)
+# attach the midpoint distance using the band's leading number
+pairs$dist_mi = as.numeric(band_mid[sub("-.*", "", pairs$dist_band)])
+# origin "mass" = origin's total exports in current dollars
+pairs$o_mass = node_df$out_strength[match(pairs$dms_orig, node_df$zone)]
+# destination "mass" = destination's total imports in current dollars
+pairs$d_mass = node_df$in_strength[match(pairs$dms_dest, node_df$zone)]
+# keep rows where both masses are positive so the logs are defined (zero flows are kept, as PPML allows)
+grav_data = pairs[pairs$o_mass > 0 & pairs$d_mass > 0, ]
+# Poisson pseudo-maximum-likelihood gravity model on current-dollar flows (quasi-Poisson gives robust-scale standard errors)
+grav = glm(usd_y ~ log(o_mass) + log(d_mass) + log(dist_mi), family = quasipoisson(link = "log"), data = grav_data)
+# coefficient matrix
+cs = summary(grav)$coefficients
+# show coefficients as a data frame
+data.frame(term = rownames(cs), estimate = round(cs[, 1], 4), std_error = round(cs[, 2], 4), t_value = round(cs[, 3], 2), p_value = signif(cs[, 4], 3), row.names = NULL)
+# squared correlation between observed and fitted flows as a pseudo R-squared
+pseudo_r2 = cor(grav_data$usd_y, fitted(grav))^2
+# store fitted flows
+grav_data$fitted = fitted(grav)
+# excess value over what the gravity model predicts (million current $)
+grav_data$excess = grav_data$usd_y - grav_data$fitted
+# 10 corridors carrying the most value above the model's prediction
+head(grav_data[order(-grav_data$excess), c("dms_orig", "dms_dest", "dist_band", "usd_y", "fitted", "excess")], 10)
+# 10 corridors carrying the most value below the model's prediction
+head(grav_data[order(grav_data$excess), c("dms_orig", "dms_dest", "dist_band", "usd_y", "fitted", "excess")], 10)
+```
+
+The PPML gravity model of current-dollar flows estimates a distance elasticity of `r round(cs["log(dist_mi)", 1], 3)` (SE = `r round(cs["log(dist_mi)", 2], 3)`, t = `r round(cs["log(dist_mi)", 3], 2)`, p = `r format.pval(cs["log(dist_mi)", 4], digits = 3)`). Holding origin and destination size fixed, the value shipped by air therefore `r ifelse(cs["log(dist_mi)", 1] > 0, "rises with distance, which fits air freight's advantage on long hauls", "falls with distance, as in a standard gravity model")`. The origin-mass elasticity is `r round(cs["log(o_mass)", 1], 3)` (SE = `r round(cs["log(o_mass)", 2], 3)`) and the destination-mass elasticity is `r round(cs["log(d_mass)", 1], 3)` (SE = `r round(cs["log(d_mass)", 2], 3)`). The squared correlation between observed and fitted flows is `r round(pseudo_r2, 3)`. Using node strengths as masses makes the model partly circular, so read it as a baseline for redistributing flows in objective (ii), not as a causal estimate.
+
+# 7. Commodities
+
+```{r commodities}
+# total current-dollar value and tons by commodity
+com_df = aggregate(cbind(usd_y, tons_y) ~ sctg2, data = df, FUN = sum)
+# share of total current-dollar value
+com_df$usd_share = round(com_df$usd_y / sum(com_df$usd_y), 4)
+# share of total tons, for comparison
+com_df$tons_share = round(com_df$tons_y / sum(com_df$tons_y), 4)
+# value density in current $ per ton (NaN when a commodity has zero tons)
+com_df$usd_per_ton = round(1000 * com_df$usd_y / com_df$tons_y, 0)
+# show commodities ordered by current-dollar value
+com_df[order(-com_df$usd_y), ]
+```
+
+```{r commodity-hubs}
+# current-dollar value shipped by each origin within each commodity (self-loops excluded)
+com_orig = aggregate(usd_y ~ sctg2 + dms_orig, data = df[!df$self_loop, ], FUN = sum)
+# total value of each commodity across origins
+com_total = named(tapply(com_orig$usd_y, com_orig$sctg2, sum))
+# sort so each commodity's largest origin comes first
+com_orig = com_orig[order(com_orig$sctg2, -com_orig$usd_y), ]
+# keep the top origin for each commodity
+top_hub = com_orig[!duplicated(com_orig$sctg2), ]
+# share of the commodity's value shipped by that top origin
+top_hub$share_of_commodity = round(top_hub$usd_y / com_total[top_hub$sctg2], 4)
+# the 10 largest exporters overall, by current-dollar value
+overall_top10 = node_df$zone[order(-node_df$out_strength)][1:10]
+# flag whether the commodity's hub is also an overall top-10 exporter
+top_hub$in_overall_top10 = top_hub$dms_orig %in% overall_top10
+# reset row names
+rownames(top_hub) = NULL
+# show commodity hubs ordered by how dominant the top origin is
+top_hub[order(-top_hub$share_of_commodity), ]
+```
+
+# 8. Change over time (2017–2024)
+
+Current dollars include inflation, so growth in current-dollar value between years mixes real change with price change. The constant-2017-dollar series is shown next to it to separate the two. Rank correlations within a year are not affected by economy-wide inflation.
+
+```{r temporal-totals}
+# index current-dollar value to 2017 = 100
+year_tot$usd_current_index = round(100 * year_tot$million_usd_current / year_tot$million_usd_current[1], 2)
+# index constant-dollar value to 2017 = 100
+year_tot$usd_2017_index = round(100 * year_tot$million_usd_2017 / year_tot$million_usd_2017[1], 2)
+# index total tons to 2017 = 100, for comparison
+year_tot$tons_index = round(100 * year_tot$thousand_tons / year_tot$thousand_tons[1], 2)
+# implied price index: current over constant dollars
+year_tot$implied_price_index = round(100 * year_tot$million_usd_current / year_tot$million_usd_2017, 2)
+# show the indexed table
+year_tot[, c("year", "million_usd_current", "usd_current_index", "million_usd_2017", "usd_2017_index", "tons_index", "implied_price_index")]
+# line plot of the current-dollar index
+plot(year_tot$year, year_tot$usd_current_index, type = "b", pch = 19, ylim = range(c(year_tot$usd_current_index, year_tot$usd_2017_index, year_tot$tons_index)), xlab = "Year", ylab = "Index (2017 = 100)", main = "Air freight value (current and constant $) and tons, indexed to 2017")
+# add the constant-dollar index
+lines(year_tot$year, year_tot$usd_2017_index, type = "b", pch = 17, lty = 2)
+# add the tonnage index
+lines(year_tot$year, year_tot$tons_index, type = "b", pch = 15, lty = 3)
+# legend for the three series
+legend("topleft", legend = c("Value (current $)", "Value (2017 $)", "Tons"), pch = c(19, 17, 15), lty = c(1, 2, 3), bty = "n")
+```
+
+```{r temporal-ranks}
+# rows used for node and edge totals (self-loops excluded)
+keep = !df$self_loop
+# current-dollar out-strength of every origin in every year (rows = origins, columns = years)
+out_by_year = sapply(years, function(y) tapply(df[[paste0("current_million dollars in ", y)]][keep], df$dms_orig[keep], sum))
+# label the columns with the years
+colnames(out_by_year) = years
+# Spearman correlation of each year's node ranking with the 2024 ranking
+data.frame(year = years, spearman_vs_2024 = round(apply(out_by_year, 2, function(x) cor(x, out_by_year[, "2024"], method = "spearman")), 4), row.names = NULL)
+# origin-destination key for every row
+pair_key = paste(df$dms_orig, df$dms_dest, sep = "|")
+# pair totals in 2017 (current dollars)
+e17 = tapply(df[["current_million dollars in 2017"]][keep], pair_key[keep], sum)
+# pair totals in 2024 (same pair order as e17)
+e24 = tapply(df[["current_million dollars in 2024"]][keep], pair_key[keep], sum)
+# report edge-ranking stability in a sentence
+cat(sprintf("Spearman correlation of corridor value (current $), 2017 vs 2024: %.4f.\n", cor(e17, e24, method = "spearman")))
+```
+
+```{r shock-2020}
+# each origin's current-dollar exports in 2019 and 2020
+shock = data.frame(zone = rownames(out_by_year), usd_2019 = out_by_year[, "2019"], usd_2020 = out_by_year[, "2020"], row.names = NULL)
+# percent change from 2019 to 2020
+shock$pct_change = round(100 * (shock$usd_2020 - shock$usd_2019) / shock$usd_2019, 2)
+# report the network-wide change in current and constant dollars in a sentence
+cat(sprintf("Total air freight value changed by %.2f%% in current dollars (%.2f%% in constant 2017 dollars) from 2019 to 2020.\n", 100 * (year_tot$million_usd_current[year_tot$year == 2020] / year_tot$million_usd_current[year_tot$year == 2019] - 1), 100 * (year_tot$million_usd_2017[year_tot$year == 2020] / year_tot$million_usd_2017[year_tot$year == 2019] - 1)))
+# keep origins exporting at least $10 million in 2019 so percent changes are meaningful
+shock_big = shock[shock$usd_2019 >= 10, ]
+# the 10 largest declines among those origins
+head(shock_big[order(shock_big$pct_change), ], 10)
+```
+
+# 9. First-pass single-node removal
+
+```{r removal}
+# total network value in current dollars (self-loops excluded)
+total_usd = sum(edges_usd$weight)
+# total network tonnage, for comparison
+total_tons = sum(edges_tons$weight)
+# out-strength in tons
+tons_out = strength(g_tons, mode = "out")
+# in-strength in tons
+tons_in = strength(g_tons, mode = "in")
+# direct loss from removing each zone = every flow into or out of it, in current dollars and in tons
+removal = data.frame(zone = node_df$zone, usd_lost = node_df$total_strength, tons_lost = unname(tons_out[node_df$zone] + tons_in[node_df$zone]))
+# current-dollar value lost as a percent of the network
+removal$usd_lost_pct = round(100 * removal$usd_lost / total_usd, 3)
+# tonnage lost as a percent of the network
+removal$tons_lost_pct = round(100 * removal$tons_lost / total_tons, 3)
+# dependency threshold: a partner depends on a zone if that zone is more than 25% of the partner's value flow
+dep_threshold = 0.25
+# number of destinations that get more than the threshold of their inflow value from each origin
+dep_dest = named(tapply(edges_usd$share_of_dest_in > dep_threshold, edges_usd$from, sum))
+# number of origins that send more than the threshold of their outflow value to each destination
+dep_orig = named(tapply(edges_usd$share_of_orig_out > dep_threshold, edges_usd$to, sum))
+# attach dependent-destination counts
+removal$dependent_destinations = unname(dep_dest[removal$zone])
+# zones that ship nothing have no dependent destinations
+removal$dependent_destinations[is.na(removal$dependent_destinations)] = 0
+# attach dependent-origin counts (lost markets)
+removal$dependent_origins = unname(dep_orig[removal$zone])
+# zones that receive nothing have no dependent origins
+removal$dependent_origins[is.na(removal$dependent_origins)] = 0
+# 15 most damaging removals by current-dollar value
+head(removal[order(-removal$usd_lost), ], 15)
+# 15 most damaging removals by tonnage, for comparison
+head(removal[order(-removal$tons_lost), ], 15)
+# rank agreement between value and tonnage losses
+rho_rm = cor(removal$usd_lost, removal$tons_lost, method = "spearman")
+```
+
+```{r removal-plot}
+# the 15 zones whose removal loses the most current-dollar value
+top_rm = head(removal[order(-removal$usd_lost), ], 15)
+# widen the left margin for zone names
+par(mar = c(4, 16, 3, 1))
+# horizontal bar chart of percent of network value lost
+barplot(rev(top_rm$usd_lost_pct), names.arg = rev(top_rm$zone), horiz = TRUE, las = 1, col = "grey40", xlab = "% of network value (current $) lost", main = "Single-zone removal: direct value loss")
+```
+
+Removal rankings by current-dollar value and by tonnage have a Spearman rank correlation of `r round(rho_rm, 3)`. `r ifelse(rho_rm < 0.8, "The two weightings rank zones' importance quite differently, so the value-based ranking used here should be justified in the write-up, for example by arguing that disruption costs scale with the value of the goods rather than their weight", "The two weightings broadly agree on which zones matter most, so the conclusions of objective (i) hold up under either one")`. This baseline counts only direct losses. The dependency counts point to where losses could spread, and the gravity model from Section 6 is the starting point for modeling how flows redistribute in objective (ii).
+
+# 10. Force-directed network visualizations
+
+All plots in this section use the disparity-filter backbone from Section 4, because the full graph is too dense to read. They share one Fruchterman–Reingold layout, so a zone sits in the same place in every plot and the panels can be compared directly. Heavier corridors pull their endpoints closer together. Edge width is proportional to log current-dollar value, and only the top 10 zones for each plot's attribute are labeled.
+
+```{r fd-setup}
+# set the seed so the force-directed layout is reproducible
+set.seed(42)
+# visualize the backbone graph built in Section 4
+g_fd = g_bb
+# zone names in the order igraph stores the backbone's vertices
+fd_names = V(g_fd)$name
+# row of node_df that matches each backbone zone
+fd_idx = match(fd_names, node_df$zone)
+# layout attraction weight: log10 current-dollar value shifted so the smallest edge has weight 1 (heavier corridors pull harder)
+lay_w = log10(E(g_fd)$weight) - min(log10(E(g_fd)$weight)) + 1
+# Fruchterman-Reingold force-directed layout, computed once and reused for every plot
+lay = layout_with_fr(g_fd, weights = lay_w, niter = 2000)
+# edge widths from 0.3 to 2.8 according to log value
+fd_edge_w = 0.3 + 2.5 * (lay_w - 1) / max(lay_w - 1)
+# total throughput of each backbone zone (used for node size in several plots)
+fd_total = node_df$total_strength[fd_idx]
+# helper: turn a nonnegative vector into vertex sizes using a square-root scale
+size_scale = function(x, lo = 2, hi = 14) {
+  # treat missing values as zero
+  x[is.na(x)] = 0
+  # a square root dampens the very skewed throughput values
+  s = sqrt(x)
+  # rescale linearly into the [lo, hi] size range
+  lo + (hi - lo) * (s - min(s)) / (max(s) - min(s))
+# end of size_scale
+}
+# helper: map a numeric vector to sequential colors in quantile bins, returning node colors and legend entries
+bin_colors = function(x, pal, n = 6) {
+  # quantile breakpoints, dropping duplicates caused by ties (e.g. many zeros)
+  br = unique(quantile(x, probs = seq(0, 1, length.out = n + 1), na.rm = TRUE))
+  # assign each value to a bin, with readable interval labels
+  b = cut(x, breaks = br, include.lowest = TRUE, dig.lab = 3)
+  # one color per bin along the palette
+  cols = colorRampPalette(pal)(nlevels(b))
+  # node colors (light grey when missing), plus legend labels and colors
+  list(col = ifelse(is.na(b), "grey85", cols[as.integer(b)]), labels = levels(b), legend_col = cols)
+# end of bin_colors
+}
+# helper: draw the backbone on the shared layout with chosen node colors and sizes, labelling the top zones by a metric
+plot_fd = function(vcol, vsize, main, label_by, n_labels = 10, ecol = adjustcolor("grey40", 0.35)) {
+  # the zones to label: top n by the labelling metric (missing values go last)
+  lab_zones = fd_names[order(-label_by)][1:n_labels]
+  # label text is the zone name without its numeric code, and no label (NA) for everyone else
+  labs = ifelse(fd_names %in% lab_zones, sub("^[0-9]+-", "", fd_names), NA)
+  # tight margins so the network fills the figure
+  par(mar = c(0.5, 0.5, 2, 0.5))
+  # draw the graph
+  plot(g_fd, layout = lay, vertex.color = vcol, vertex.size = vsize, vertex.frame.color = "grey30", vertex.label = labs, vertex.label.cex = 0.7, vertex.label.color = "black", vertex.label.family = "sans", vertex.label.dist = 0.6, edge.width = fd_edge_w, edge.color = ecol, edge.arrow.size = 0.15, edge.curved = 0.15, main = main)
+# end of plot_fd
+}
+# report the size of what is being drawn
+cat(sprintf("The force-directed plots show %d zones and %d backbone corridors.\n", vcount(g_fd), ecount(g_fd)))
+```
+
+## 10.1 Throughput
+
+```{r fd-throughput, fig.width = 9, fig.height = 9}
+# nodes sized by total current-dollar value in plus out, all in one neutral color
+plot_fd("grey65", size_scale(fd_total), "Backbone: node size = total throughput (current $)", fd_total)
+```
+
+## 10.2 Producer vs. consumer role
+
+```{r fd-net-balance, fig.width = 9, fig.height = 9}
+# net balance (exports minus imports) of each backbone zone
+fd_net = node_df$net_balance[fd_idx]
+# signed square-root scaling into [-1, 1] so a few huge exporters do not wash out the colors
+net_scaled = sign(fd_net) * sqrt(abs(fd_net)) / max(sqrt(abs(fd_net)))
+# diverging palette: red = net consumer, white = balanced, blue = net producer
+div_pal = colorRampPalette(c("#b2182b", "#f7f7f7", "#2166ac"))(101)
+# pick each node's color from the palette
+net_col = div_pal[round(50 * net_scaled) + 51]
+# draw, sized by throughput and labelled by the most unbalanced zones
+plot_fd(net_col, size_scale(fd_total), "Backbone: color = net balance (exports - imports)", abs(fd_net))
+# legend for the diverging scale
+legend("bottomleft", legend = c("Net consumer", "Balanced", "Net producer"), pt.bg = c("#b2182b", "#f7f7f7", "#2166ac"), pch = 21, pt.cex = 1.8, bty = "n", cex = 0.8)
+```
+
+## 10.3 Supplier concentration (import dependence)
+
+```{r fd-hhi, fig.width = 9, fig.height = 9}
+# supplier HHI for each backbone zone
+fd_hhi = node_df$in_hhi[fd_idx]
+# imports of each backbone zone
+fd_in = node_df$in_strength[fd_idx]
+# bin the HHI into sequential orange colors
+hhi_bc = bin_colors(fd_hhi, pal = c("#fff5eb", "#7f2704"))
+# label only zones with above-median imports, so tiny importers with one supplier are not labelled
+hhi_label = ifelse(fd_in >= median(node_df$in_strength), fd_hhi, NA)
+# draw, sized by imports
+plot_fd(hhi_bc$col, size_scale(fd_in), "Backbone: color = supplier HHI, size = imports", hhi_label)
+# legend for the HHI bins
+legend("bottomleft", legend = hhi_bc$labels, pt.bg = hhi_bc$legend_col, pch = 21, pt.cex = 1.6, title = "Supplier HHI", bty = "n", cex = 0.75)
+```
+
+## 10.4 Weighted betweenness
+
+```{r fd-betweenness, fig.width = 9, fig.height = 9}
+# weighted betweenness from Section 5, in the backbone's vertex order
+fd_btw = unname(btw[fd_names])
+# bin betweenness into sequential purple colors
+btw_bc = bin_colors(fd_btw, pal = c("#fcfbfd", "#3f007d"))
+# draw, sized by throughput and labelled by betweenness
+plot_fd(btw_bc$col, size_scale(fd_total), "Backbone: color = weighted betweenness", fd_btw)
+# legend for the betweenness bins
+legend("bottomleft", legend = btw_bc$labels, pt.bg = btw_bc$legend_col, pch = 21, pt.cex = 1.6, title = "Betweenness", bty = "n", cex = 0.75)
+```
+
+## 10.5 Removal impact (value)
+
+```{r fd-removal, fig.width = 9, fig.height = 9}
+# percent of network current-dollar value lost if each backbone zone is removed (Section 9)
+fd_vloss = removal$usd_lost_pct[match(fd_names, removal$zone)]
+# number of destinations that depend on each zone for more than 25% of their inflow
+fd_dep = removal$dependent_destinations[match(fd_names, removal$zone)]
+# bin value loss into sequential red colors
+rm_bc = bin_colors(fd_vloss, pal = c("#fff5f0", "#67000d"))
+# draw: color = value lost, size = number of dependent destinations
+plot_fd(rm_bc$col, size_scale(fd_dep), "Backbone: color = % value lost on removal, size = dependent destinations", fd_vloss)
+# legend for the value-loss bins
+legend("bottomleft", legend = rm_bc$labels, pt.bg = rm_bc$legend_col, pch = 21, pt.cex = 1.6, title = "% value lost", bty = "n", cex = 0.75)
+```
+
+## 10.6 Dominant export commodity
+
+```{r fd-commodity, fig.width = 9, fig.height = 9}
+# value shipped by origin and commodity (from Section 7), sorted so each origin's largest commodity comes first
+dom = com_orig[order(com_orig$dms_orig, -com_orig$usd_y), ]
+# keep each origin's top commodity
+dom = dom[!duplicated(dom$dms_orig), ]
+# dominant commodity of each backbone zone
+fd_dom = dom$sctg2[match(fd_names, dom$dms_orig)]
+# zones with no exports (or zero-value exports) get their own category
+fd_dom[is.na(fd_dom) | dom$usd_y[match(fd_names, dom$dms_orig)] %in% c(0, NA)] = "No exports"
+# the 7 most common dominant commodities keep their own color
+top_dom = names(sort(table(fd_dom[fd_dom != "No exports"]), decreasing = TRUE))[1:min(7, length(unique(fd_dom[fd_dom != "No exports"])))]
+# all other commodities are grouped as "Other"
+fd_dom_grp = ifelse(fd_dom %in% c(top_dom, "No exports"), fd_dom, "Other")
+# legend order: the top commodities, then Other, then No exports
+dom_levels = c(top_dom, "Other", "No exports")
+# colorblind-safe qualitative palette (Okabe-Ito) plus greys for Other and No exports
+dom_pal = setNames(c("#E69F00", "#56B4E9", "#009E73", "#F0E442", "#0072B2", "#D55E00", "#CC79A7")[seq_along(top_dom)], top_dom)
+# add the grey shades for the two catch-all categories
+dom_pal = c(dom_pal, "Other" = "grey60", "No exports" = "white")
+# draw, colored by dominant commodity and sized by throughput
+plot_fd(unname(dom_pal[fd_dom_grp]), size_scale(fd_total), "Backbone: color = dominant export commodity (by value)", fd_total)
+# legend for the commodity colors
+legend("bottomleft", legend = dom_levels, pt.bg = unname(dom_pal[dom_levels]), pch = 21, pt.cex = 1.6, bty = "n", cex = 0.75)
+```
+
+## 10.7 Census region
+
+```{r fd-region, fig.width = 9, fig.height = 9}
+# the first two digits of a FAF zone code are the state FIPS code
+fd_fips = substr(fd_names, 1, 2)
+# Northeast state FIPS codes
+ne = c("09", "23", "25", "33", "44", "50", "34", "36", "42")
+# Midwest state FIPS codes
+mw = c("17", "18", "26", "39", "55", "19", "20", "27", "29", "31", "38", "46")
+# South state FIPS codes (including DC)
+so = c("10", "11", "12", "13", "24", "37", "45", "51", "54", "01", "21", "28", "47", "05", "22", "40", "48")
+# contiguous West state FIPS codes (Alaska and Hawaii are shown separately)
+we = c("04", "08", "16", "30", "32", "35", "49", "56", "06", "41", "53")
+# assign each zone to a region, separating Alaska (02) and Hawaii (15)
+fd_region = ifelse(fd_fips %in% ne, "Northeast", ifelse(fd_fips %in% mw, "Midwest", ifelse(fd_fips %in% so, "South", ifelse(fd_fips %in% we, "West", ifelse(fd_fips %in% c("02", "15"), "Alaska / Hawaii", "Unknown")))))
+# one color per region
+region_pal = c("Northeast" = "#0072B2", "Midwest" = "#009E73", "South" = "#D55E00", "West" = "#E69F00", "Alaska / Hawaii" = "#CC79A7", "Unknown" = "grey60")
+# draw, colored by region and sized by throughput
+plot_fd(unname(region_pal[fd_region]), size_scale(fd_total), "Backbone: color = Census region", fd_total)
+# legend for regions that actually appear
+legend("bottomleft", legend = names(region_pal)[names(region_pal) %in% fd_region], pt.bg = region_pal[names(region_pal) %in% fd_region], pch = 21, pt.cex = 1.6, bty = "n", cex = 0.8)
+```
+
+## 10.8 Corridors above and below the gravity model's prediction
+
+```{r fd-gravity, fig.width = 9, fig.height = 9}
+# sum the gravity-model excess over distance bands for each origin-destination pair (Section 6)
+pair_excess = aggregate(excess ~ dms_orig + dms_dest, data = grav_data, FUN = sum)
+# key for each pair in the excess table
+pex_key = paste(pair_excess$dms_orig, pair_excess$dms_dest, sep = "|")
+# origin and destination names of each backbone edge
+fd_ends = ends(g_fd, E(g_fd))
+# matching key for each backbone edge
+fd_key = paste(fd_ends[, 1], fd_ends[, 2], sep = "|")
+# excess flow on each backbone edge
+fd_ex = pair_excess$excess[match(fd_key, pex_key)]
+# red = carries more than predicted, blue = carries less, grey = not in the model
+fd_ecol = ifelse(is.na(fd_ex), adjustcolor("grey60", 0.3), ifelse(fd_ex > 0, adjustcolor("#b2182b", 0.6), adjustcolor("#2166ac", 0.6)))
+# draw with grey nodes and colored edges, labelling the zones with the most throughput
+plot_fd("grey80", size_scale(fd_total), "Backbone: edge color = observed minus gravity-predicted value (current $)", fd_total, ecol = fd_ecol)
+# legend for the edge colors
+legend("bottomleft", legend = c("More than predicted", "Less than predicted"), col = c("#b2182b", "#2166ac"), lwd = 3, bty = "n", cex = 0.8)
+```
+
+## 10.9 A single commodity layer
+
+```{r fd-commodity-layer, fig.width = 9, fig.height = 9}
+# commodity to draw; change this to any sctg2 label
+com_choice = "21-Pharmaceuticals"
+# number of heaviest corridors to keep for readability
+n_top_edges = 150
+# rows of the chosen commodity with positive current-dollar value, excluding self-loops
+com_rows = df[df$sctg2 == com_choice & !df$self_loop & df$usd_y > 0, ]
+# sum current-dollar value over distance bands for each origin-destination pair
+e_com = aggregate(usd_y ~ dms_orig + dms_dest, data = com_rows, FUN = sum)
+# rename columns for igraph
+names(e_com) = c("from", "to", "weight")
+# keep the heaviest corridors
+e_com = head(e_com[order(-e_com$weight), ], n_top_edges)
+# graph of this commodity layer
+g_com = graph_from_data_frame(e_com, directed = TRUE)
+# log-scaled attraction weights for this layer
+com_w = log10(E(g_com)$weight) - min(log10(E(g_com)$weight)) + 1
+# force-directed layout for this layer
+lay_com = layout_with_fr(g_com, weights = com_w, niter = 2000)
+# total value in and out of each zone within this commodity
+com_str = strength(g_com, mode = "all")
+# net value balance within this commodity
+com_net = strength(g_com, mode = "out") - strength(g_com, mode = "in")
+# signed square-root scaling of the balance into [-1, 1]
+com_net_s = sign(com_net) * sqrt(abs(com_net)) / max(sqrt(abs(com_net)))
+# label the 10 zones with the most value in this layer
+com_labs = ifelse(names(com_str) %in% names(sort(com_str, decreasing = TRUE))[1:10], sub("^[0-9]+-", "", names(com_str)), NA)
+# tight margins
+par(mar = c(0.5, 0.5, 2, 0.5))
+# draw: size = value throughput, color = producer (blue) vs consumer (red) within this commodity
+plot(g_com, layout = lay_com, vertex.size = size_scale(com_str), vertex.color = div_pal[round(50 * com_net_s) + 51], vertex.frame.color = "grey30", vertex.label = com_labs, vertex.label.cex = 0.7, vertex.label.color = "black", vertex.label.family = "sans", vertex.label.dist = 0.6, edge.width = 0.3 + 2.5 * (com_w - 1) / max(com_w - 1), edge.color = adjustcolor("grey40", 0.4), edge.arrow.size = 0.2, edge.curved = 0.15, main = paste0(com_choice, ": top ", n_top_edges, " corridors by value"))
+# legend for the diverging colors
+legend("bottomleft", legend = c("Net consumer", "Balanced", "Net producer"), pt.bg = c("#b2182b", "#f7f7f7", "#2166ac"), pch = 21, pt.cex = 1.8, bty = "n", cex = 0.8)
+```
+
+## 10.10 Interactive force-directed graph (optional)
+
+This version runs a live physics simulation in the knitted HTML: drag nodes around, zoom, and hover for details. Colors show net balance, as in 10.2. It needs the `visNetwork` package.
+
+```{r fd-interactive}
+# only build the interactive graph if visNetwork is installed
+if (requireNamespace("visNetwork", quietly = TRUE)) {
+  # node table: id, short label, hover text, size by throughput, color by net balance
+  vn_nodes = data.frame(id = fd_names, label = sub("^[0-9]+-", "", fd_names), title = paste0(fd_names, "<br>Throughput: ", round(fd_total, 2), " million current $<br>Net balance: ", round(fd_net, 2)), value = fd_total, color = net_col)
+  # edge table: direction arrows, width by log value
+  vn_edges = data.frame(from = fd_ends[, 1], to = fd_ends[, 2], value = lay_w, arrows = "to", color = "rgba(100,100,100,0.35)")
+  # build the network, highlight neighbours on click, and use ForceAtlas2 physics
+  visNetwork::visPhysics(visNetwork::visOptions(visNetwork::visNetwork(vn_nodes, vn_edges, width = "100%", height = "750px"), highlightNearest = TRUE), solver = "forceAtlas2Based", stabilization = list(iterations = 300))
+# otherwise explain how to enable it
+} else {
+  # message shown when visNetwork is not installed
+  cat("Install visNetwork with install.packages('visNetwork') to get the interactive version of this graph.\n")
+# end of the if/else
+}
+```
+
+# 11. Network on a U.S. map
+
+All 132 zones are placed at their approximate geographic location: the metro core, the main city of a "Rest of" zone, or the main city or state center for whole-state zones. The coordinates come from `faf_zone_coords.csv`, which needs to be in the same folder as this file. Alaska and Hawaii are moved into insets. Everything on this map is weighted by value in current (nominal) million dollars, not tons: node size shows total value throughput, node fill shows net value balance, and curve width and darkness show corridor value. The corridors come from the current-dollar backbone built in Section 4. Set `edge_set` to `"backbone"`, `"top"` or `"all"` to choose which corridors are drawn.
+
+```{r us-map-network, fig.width = 12, fig.height = 8}
+# load ggplot2 for the layered map
+library(ggplot2)
+# load maps, which supplies the state and world outlines used by map_data()
+library(maps)
+# read approximate zone coordinates, keeping the code as text so leading zeros survive
+zone_xy = read.csv("faf_zone_coords.csv", colClasses = c(code = "character"))
+# node table from Section 3, already weighted by current dollars
+cur_nodes = node_df
+# 3-digit FAF code for every zone
+cur_nodes$code = substr(cur_nodes$zone, 1, 3)
+# zones in the data that have no coordinates
+missing_xy = setdiff(cur_nodes$code, zone_xy$code)
+# stop with a clear message if any zone is missing from the coordinate file
+if (length(missing_xy) > 0) stop(paste("No coordinates for zone codes:", paste(missing_xy, collapse = ", ")))
+# helper: shrink Alaska and move it into an inset at the lower left
+to_ak_inset = function(lon, lat) data.frame(x = -125 + (lon + 170) * 0.33, y = 21 + (lat - 51) * 0.33)
+# helper: move Hawaii into an inset south of Arizona and New Mexico
+to_hi_inset = function(lon, lat) data.frame(x = -108 + (lon + 161), y = 22 + (lat - 18.5))
+# lower-48 state outlines
+states = map_data("state")
+# unique polygon id for each state piece
+states$grp = paste0("s", states$group)
+# U.S. outlines from the world map, which include Alaska and Hawaii
+usa = map_data("world", region = "USA")
+# smallest latitude of each world-map polygon
+g_minlat = tapply(usa$lat, usa$group, min)
+# largest latitude of each polygon
+g_maxlat = tapply(usa$lat, usa$group, max)
+# smallest longitude of each polygon
+g_minlon = tapply(usa$long, usa$group, min)
+# largest longitude of each polygon
+g_maxlon = tapply(usa$long, usa$group, max)
+# Alaska pieces: north of 51N and west of 129W (Aleutian islands past the date line are dropped)
+ak_groups = names(g_minlat)[g_minlat > 51 & g_maxlon < -129 & g_minlon > -180]
+# Hawaii pieces: inside the islands' bounding box
+hi_groups = names(g_minlat)[g_minlat > 18 & g_maxlat < 23 & g_minlon > -161 & g_maxlon < -154]
+# Alaska outline rows
+ak_raw = usa[as.character(usa$group) %in% ak_groups, ]
+# Alaska outline moved into the inset
+ak_xy = to_ak_inset(ak_raw$long, ak_raw$lat)
+# Alaska polygons in plot coordinates
+ak_poly = data.frame(long = ak_xy$x, lat = ak_xy$y, grp = paste0("ak", ak_raw$group))
+# Hawaii outline rows
+hi_raw = usa[as.character(usa$group) %in% hi_groups, ]
+# Hawaii outline moved into the inset
+hi_xy = to_hi_inset(hi_raw$long, hi_raw$lat)
+# Hawaii polygons in plot coordinates
+hi_poly = data.frame(long = hi_xy$x, lat = hi_xy$y, grp = paste0("hi", hi_raw$group))
+# all outlines together
+map_poly = rbind(states[, c("long", "lat", "grp")], ak_poly, hi_poly)
+# node table with coordinates attached (all 132 zones)
+map_nodes = merge(cur_nodes, zone_xy[, c("code", "lon", "lat")], by = "code")
+# plot x starts as the true longitude
+map_nodes$x = map_nodes$lon
+# plot y starts as the true latitude
+map_nodes$y = map_nodes$lat
+# Alaska zone rows
+is_ak = map_nodes$code == "020"
+# Hawaii zone rows
+is_hi = map_nodes$code %in% c("151", "159")
+# move the Alaska zone into its inset
+map_nodes[is_ak, c("x", "y")] = to_ak_inset(map_nodes$lon[is_ak], map_nodes$lat[is_ak])
+# move the Hawaii zones into their inset
+map_nodes[is_hi, c("x", "y")] = to_hi_inset(map_nodes$lon[is_hi], map_nodes$lat[is_hi])
+# signed square-root scaling of net balance into [-1, 1] for the fill scale
+map_nodes$net_scaled = sign(map_nodes$net_balance) * sqrt(abs(map_nodes$net_balance)) / max(sqrt(abs(map_nodes$net_balance)))
+# short label: zone name without its numeric code
+map_nodes$label = sub("^[0-9]+-", "", map_nodes$zone)
+# which corridors to draw: "backbone" (Section 4), "top" (heaviest n_top) or "all" (every edge; slow and dense)
+edge_set = "backbone"
+# number of corridors drawn when edge_set = "top"
+n_top = 300
+# pick the current-dollar edge list
+map_edges = switch(edge_set, backbone = backbone[, c("from", "to", "weight")], top = head(edges_usd[order(-edges_usd$weight), c("from", "to", "weight")], n_top), all = edges_usd[, c("from", "to", "weight")])
+# origin x
+map_edges$x = map_nodes$x[match(map_edges$from, map_nodes$zone)]
+# origin y
+map_edges$y = map_nodes$y[match(map_edges$from, map_nodes$zone)]
+# destination x
+map_edges$xend = map_nodes$x[match(map_edges$to, map_nodes$zone)]
+# destination y
+map_edges$yend = map_nodes$y[match(map_edges$to, map_nodes$zone)]
+# log current dollars drives curve width and darkness
+map_edges$log_w = log10(map_edges$weight)
+# draw light corridors first so heavy ones end up on top
+map_edges = map_edges[order(map_edges$weight), ]
+# the 12 largest zones by throughput get labels
+lab_nodes = head(map_nodes[order(-map_nodes$total_strength), ], 12)
+# start an empty plot
+p = ggplot()
+# state outlines plus the Alaska and Hawaii insets
+p = p + geom_polygon(data = map_poly, aes(x = long, y = lat, group = grp), fill = "grey95", color = "grey70", linewidth = 0.2)
+# dashed boxes around the two insets
+p = p + annotate("rect", xmin = c(-128.8, -108.6), xmax = c(-111.3, -101.2), ymin = c(20.5, 21.5), ymax = c(28.3, 26.4), fill = NA, color = "grey60", linewidth = 0.3, linetype = "dashed")
+# inset titles
+p = p + annotate("text", x = c(-128.5, -108.3), y = c(28.8, 26.9), label = c("Alaska (not to scale)", "Hawaii"), hjust = 0, size = 3, color = "grey40")
+# corridors as curved directed edges, with an arrowhead at the destination
+p = p + geom_curve(data = map_edges, aes(x = x, y = y, xend = xend, yend = yend, linewidth = log_w, alpha = log_w), curvature = 0.2, color = "grey25", arrow = arrow(length = unit(0.07, "cm"), type = "closed"))
+# zones as points: size = throughput, fill = net balance
+p = p + geom_point(data = map_nodes, aes(x = x, y = y, size = total_strength, fill = net_scaled), shape = 21, color = "grey20", stroke = 0.3)
+# labels for the largest zones, skipping any that would overlap
+p = p + geom_text(data = lab_nodes, aes(x = x, y = y, label = label), size = 2.8, vjust = -1.1, check_overlap = TRUE)
+# curve width range (no legend)
+p = p + scale_linewidth(range = c(0.05, 1.4), guide = "none")
+# curve transparency range (no legend)
+p = p + scale_alpha(range = c(0.08, 0.8), guide = "none")
+# point area proportional to throughput
+p = p + scale_size_area(max_size = 10, name = "Throughput\n(million current $)")
+# diverging fill: red = net consumer, white = balanced, blue = net producer
+p = p + scale_fill_gradient2(low = "#b2182b", mid = "#f7f7f7", high = "#2166ac", midpoint = 0, limits = c(-1, 1), breaks = c(-1, 0, 1), labels = c("Net consumer", "Balanced", "Net producer"), name = "Net balance")
+# keep the map's aspect ratio roughly correct without a projection package
+p = p + coord_quickmap(xlim = c(-129, -66), ylim = c(20, 50))
+# title and caption describing what is drawn
+p = p + labs(title = paste("U.S. air freight network by value,", yr, "(current dollars)"), caption = paste0("Corridors: ", edge_set, " (", nrow(map_edges), " edges, weighted by current million $). Arrowheads mark destinations. Zone positions are approximate."))
+# plain background with legends underneath
+p = p + theme_void() + theme(legend.position = "bottom", plot.title = element_text(face = "bold"))
+# show the map
+p
+```
